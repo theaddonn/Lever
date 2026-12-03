@@ -4,9 +4,10 @@
 // comes from the "settings-tabs-groups" factory and its section factories, each page is a GroupInfoComponent, and
 // a page's rows come from the factory registered under the page id. A GroupInfoComponent inside a page renders as a
 // titled section whose rows come from the factory registered under its id. The registry is built lazily by
-// ClientInstance::getSettingsRegistry -> Settings::RegistryBuilder::buildDefaultSettingsRegistry (exported), so
-// hooking that one function and editing the fresh registry is enough: append a "Mods" nav section listing one page
-// per mod, and register the factories that build each mod's page (its sections) and each section's rows.
+// ClientInstance::getSettingsRegistry -> Settings::RegistryBuilder::buildDefaultSettingsRegistry, so hooking that
+// one function (by address: LeviLamina has no symbol for it on this build) and editing the fresh registry is
+// enough: append a "Mods" nav section listing one page per mod, and register the factories that build each mod's
+// page (its sections) and each section's rows.
 //
 // Every embedded copy installs this hook; the election decides which copy injects (the host). The others only pass
 // through, so a chain of N hooks still adds the page once.
@@ -22,7 +23,6 @@
 #include "mc/client/settings/IBuilderContext.h"
 #include "mc/client/settings/IRegistry.h"
 #include "mc/client/settings/Registry.h"
-#include "mc/client/settings/RegistryBuilder.h"
 
 #include <memory>
 #include <mutex>
@@ -175,14 +175,14 @@ int registerPageFactories(::Settings::Registry& reg) {
     for (const Mod& mod : m.mods) {
         if (const std::string key = modKey(mod); factories.find(key) == factories.end()) {
             std::string modId = mod.info.id;
-            reg.registerSettingsFactory(key, native::Factory([modId] { return buildModPage(modId); }));
+            native::registerFactory(reg, key, native::Factory([modId] { return buildModPage(modId); }));
             ++added;
         }
         for (const Page& page : mod.pages) {
             const std::string key = pageKey(mod, page);
             if (factories.find(key) != factories.end()) continue;
             std::string modId = mod.info.id, pageId = page.id;
-            reg.registerSettingsFactory(key, native::Factory([modId, pageId] { return buildPage(modId, pageId); }));
+            native::registerFactory(reg, key, native::Factory([modId, pageId] { return buildPage(modId, pageId); }));
             ++added;
         }
     }
@@ -192,14 +192,14 @@ int registerPageFactories(::Settings::Registry& reg) {
 void injectInto(::Settings::Registry& reg) {
     // 1. A "Mods" section in the nav, or (fallback) an entry at the end of General.
     if (appendEntry(reg, kTabsKey, kSectionKey, "Mods", std::nullopt)) {
-        reg.registerSettingsFactory(kSectionKey, native::Factory(&buildSection));
+        native::registerFactory(reg, kSectionKey, native::Factory(&buildSection));
     } else {
         logWarn(std::string("settings: factory '") + kTabsKey + "' not found; falling back to the General section");
         if (!appendEntry(reg, kGeneralKey, kOverviewKey, "Lever Mods", std::string("Settings of installed mods")))
             logWarn(std::string("settings: factory '") + kGeneralKey + "' not found; the Mods page has no nav entry");
     }
     // 2. The overview page and one factory per registered page.
-    reg.registerSettingsFactory(kOverviewKey, native::Factory(&buildOverview));
+    native::registerFactory(reg, kOverviewKey, native::Factory(&buildOverview));
     const int pages = registerPageFactories(reg);
     logInfo(
         std::string("settings: registered group ") + kOverviewKey + " and " + std::to_string(pages) + " mod/section factories; toggles "
@@ -207,13 +207,9 @@ void injectInto(::Settings::Registry& reg) {
     );
 }
 
-void onRegistryBuilt(
-    const std::shared_ptr<::Settings::IRegistry>&                       reg,
-    const std::shared_ptr<::Settings::RegistryBuilder::IBuilderContext>& context
-) {
+void onRegistryBuilt(const std::shared_ptr<::Settings::IRegistry>& reg) {
     logInfo("settings: buildDefaultSettingsRegistry hit");
     if (!reg) return;
-    if (context) native::setOptionRegistry(&context->getOptions());
     // The settings screen can open from the main menu before any level join: make sure the election ran. Every
     // mod has loaded and enabled by the time a screen exists, so all copies are in the slot.
     client::attachAndFlush();
@@ -232,13 +228,13 @@ void onRegistryBuilt(
 LL_STATIC_HOOK(
     BuildRegistryHook,
     ll::memory::HookPriority::Normal,
-    &::Settings::RegistryBuilder::buildDefaultSettingsRegistry,
+    native::buildRegistryAddress(),
     ::std::shared_ptr<::Settings::IRegistry>,
     ::std::shared_ptr<::Settings::RegistryBuilder::IBuilderContext> context
 ) {
     auto reg = origin(context);
     try {
-        onRegistryBuilt(reg, context);
+        onRegistryBuilt(reg);
     } catch (...) {
         logWarn("settings: exception while injecting into the settings registry; page skipped");
     }
@@ -254,12 +250,13 @@ bool gHooked = false;
 
 void installSettingsHook() {
     if (gHooked) return;
+    if (!native::supported()) return; // unknown game build: logged once, nothing is hooked
     try {
         BuildRegistryHook::hook();
         gHooked = true;
         logInfo("settings: hook on Settings::RegistryBuilder::buildDefaultSettingsRegistry installed");
     } catch (...) {
-        logWarn("settings: could not hook buildDefaultSettingsRegistry (symbol unresolved?); no Mods page");
+        logWarn("settings: could not hook buildDefaultSettingsRegistry; no Mods page");
     }
 }
 

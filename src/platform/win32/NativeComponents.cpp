@@ -5,13 +5,10 @@
 #include "internal/SliderGrid.h"
 
 #include "ll/api/memory/Memory.h"
-#include "mc/client/options/IOptionRegistry.h"
+#include "mc/client/settings/AsyncProgressInfo.h"
 #include "mc/client/settings/BannerType.h"
 #include "mc/client/settings/BooleanConfirmationRequest.h"
-#include "mc/client/settings/FactoryUtil.h"
-#include "mc/options/option_types/Option.h"
-#include "mc/options/option_types/OptionID.h"
-#include "mc/options/option_types/OptionType.h"
+#include "mc/client/settings/ConfirmationRequest.h"
 #include "mc/client/settings/LocStringData.h"
 #include "mc/client/settings/OptionData.h"
 #include "mc/deps/core/memory/IMemoryAllocator.h"
@@ -36,7 +33,10 @@ namespace lever::detail::native {
 
 namespace {
 
-// ---- real in-game layout (1.26.51) ----
+// ---- real in-game layout and addresses: Minecraft Bedrock 1.26.60.5 ----
+//
+// Everything in this block is specific to one game build. supported() checks the build before any of it is used.
+constexpr const char* kGameVersion = "1.26.60.5";
 constexpr std::size_t kVariantSize = 0x3d0;
 constexpr std::size_t kIndexOffset = 0x3c8;
 constexpr std::size_t kTypeOffset  = 0x48;  // SettingsType (int) in the component base
@@ -49,13 +49,58 @@ enum VariantIndex : unsigned char {
 enum SettingsTypeValue : int { kTypeNumber = 0, kTypeBoolean = 1, kTypeString = 2, kTypeBanner = 7 };
 
 // Component vtables (image RVAs). 0 = unknown for this build: that widget kind is not hand-built.
-constexpr std::uintptr_t kVtString      = 0xe8bfb90;
-constexpr std::uintptr_t kVtBanner      = 0xe8bfc10;
-constexpr std::uintptr_t kVtNumberFloat = 0xe7873c0;
-// The BooleanComponent vtable is not identifiable statically (the only vtable with its destructor shape turned out
-// to be OptionComponent's). booleanVtable() discovers it at runtime from a throw-away element built by the exported
-// Settings::FactoryUtil::addBoolean with a vanilla boolean OptionID and our own provider.
-::IOptionRegistry* gOptions = nullptr;
+constexpr std::uintptr_t kVtBoolean     = 0xf0a5380; // shared with OptionComponent (the linker folds the two)
+constexpr std::uintptr_t kVtString      = 0xf0a53a0;
+constexpr std::uintptr_t kVtBanner      = 0xf0a5420;
+constexpr std::uintptr_t kVtNumberFloat = 0xf0a8040;
+// Slot 1 of every component vtable (the shared Component::getDefaultState).
+constexpr std::uintptr_t kGetDefaultState = 0xb3bad0;
+
+// Game functions (image RVAs). LeviLamina 26.60 no longer resolves the Settings:: symbols on the client, so they
+// are called by address. Signatures: see the *Fn aliases below.
+constexpr std::uintptr_t kFnBuildRegistry   = 0x2063950; // Settings::RegistryBuilder::buildDefaultSettingsRegistry
+constexpr std::uintptr_t kFnRegisterFactory = 0x2062780; // Settings::Registry::registerSettingsFactory
+constexpr std::uintptr_t kFnTextCtor        = 0xb37fd0;  // Settings::TextComponent::TextComponent
+constexpr std::uintptr_t kFnGroupInfoCtor   = 0xb38510;  // Settings::GroupInfoComponent::GroupInfoComponent
+constexpr std::uintptr_t kFnOptionCtor      = 0xb362f0;  // Settings::OptionComponent::OptionComponent
+constexpr std::uintptr_t kFnActionCtor      = 0xb36f50;  // Settings::ActionComponent::ActionComponent
+// Publishes a component's pub/sub block (component + 0x140); see wireChangeListener.
+constexpr std::uintptr_t kPublishChanged = 0x1552a0;
+
+// The first bytes of each function above in the supported build. A build where any of them differs is refused.
+struct Fingerprint {
+    const char*                      name;
+    std::uintptr_t                   rva;
+    std::size_t                      offset; // into the function
+    std::initializer_list<unsigned char> bytes;
+};
+const Fingerprint kFingerprints[] = {
+    {"buildDefaultSettingsRegistry", kFnBuildRegistry, 0,
+     {0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81,
+      0xEC, 0x40, 0x03, 0x00, 0x00, 0x48, 0x8D, 0xAC, 0x24, 0x80, 0x00, 0x00}},
+    {"registerSettingsFactory", kFnRegisterFactory, 0,
+     {0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53,
+      0x48, 0x83, 0xEC, 0x68, 0x48, 0x8D, 0x6C, 0x24, 0x60, 0x48, 0xC7, 0x45}},
+    {"TextComponent", kFnTextCtor, 0,
+     {0x55, 0x56, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00, 0x48, 0x8D, 0xAC,
+      0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0xC7, 0x45, 0x10, 0xFE, 0xFF, 0xFF}},
+    {"TextComponent (type)", kFnTextCtor, 0x77, {0x41, 0xB9, 0x05, 0x00, 0x00, 0x00}}, // passes SettingsType::Text
+    {"GroupInfoComponent", kFnGroupInfoCtor, 0,
+     {0x55, 0x56, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00, 0x48, 0x8D, 0xAC,
+      0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0xC7, 0x45, 0x10, 0xFE, 0xFF, 0xFF}},
+    {"GroupInfoComponent (type)", kFnGroupInfoCtor, 0x77, {0x41, 0xB9, 0x06, 0x00, 0x00, 0x00}}, // SettingsType::GroupInfo
+    {"OptionComponent", kFnOptionCtor, 0,
+     {0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53,
+      0x48, 0x81, 0xEC, 0xD8, 0x00, 0x00, 0x00, 0x48, 0x8D, 0xAC, 0x24, 0x80}},
+    {"ActionComponent", kFnActionCtor, 0,
+     {0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53,
+      0x48, 0x81, 0xEC, 0xF8, 0x00, 0x00, 0x00, 0x48, 0x8D, 0xAC, 0x24, 0x80}},
+    {"publish", kPublishChanged, 0,
+     {0x55, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x88, 0x02, 0x00, 0x00, 0x48,
+      0x8D, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x29, 0xB5, 0xF0, 0x01}},
+    {"getDefaultState", kGetDefaultState, 0, {0x56, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0xCE, 0x48, 0x8B, 0x05}},
+};
+const std::uintptr_t kCheckedVtables[] = {kVtBoolean, kVtString, kVtBanner, kVtNumberFloat};
 
 // Descriptions are resolved through I18n by the settings queries and DROPPED when the lookup returns the input
 // unchanged (a missing key comes back as itself), while names are shown verbatim. So every
@@ -82,6 +127,72 @@ std::uintptr_t imageBase() {
     return base;
 }
 
+template <class Fn>
+Fn* gameFn(std::uintptr_t rva) {
+    return reinterpret_cast<Fn*>(imageBase() + rva);
+}
+
+// The game functions called by address. `self` is raw storage for the object under construction; by-value
+// parameters follow the SDK declarations, so the compiler passes them the way the game expects.
+using TextCtorFn = void*(void* self, std::string_view id, std::string_view name, std::optional<std::string> description);
+using OptionCtorFn = void*(
+    void*                                               self,
+    std::string_view                                    id,
+    std::string_view                                    name,
+    std::optional<std::string>                          description,
+    std::unique_ptr<::Settings::IOptionsDataProvider> dataProvider
+);
+// A disengaged std::optional<T> argument without needing T's (unresolvable) destructor on our side: all zero, so the
+// engaged flag at the end reads false. Larger than 8 bytes, hence passed by address like the real type.
+template <std::size_t N>
+struct EmptyOptional {
+    alignas(8) unsigned char bytes[N]{};
+};
+static_assert(sizeof(std::optional<::Settings::ConfirmationRequest>) == 0x88, "optional<ConfirmationRequest> size");
+static_assert(sizeof(std::optional<::Settings::AsyncProgressInfo>) == 0xb0, "optional<AsyncProgressInfo> size");
+using ActionCtorFn = void*(
+    void*                                              self,
+    std::string_view                                   id,
+    std::string_view                                   name,
+    std::optional<std::string>                         description,
+    std::string_view                                   actionLabel,
+    std::function<void(std::function<void(bool)>)>     actionCallback,
+    EmptyOptional<0x88>                                confirmationRequest,
+    EmptyOptional<0xb0>                                asyncProgressInfo,
+    std::unique_ptr<::Settings::IActionDataProvider> dataProvider
+);
+using RegisterFactoryFn = void(void* registry, std::string_view key, Factory&& factory);
+
+/// true when [imageBase + rva, +size) lies inside the mapped game image.
+bool inImage(std::uintptr_t rva, std::size_t size) {
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(imageBase());
+    if (!dos || dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(imageBase() + static_cast<std::uintptr_t>(dos->e_lfanew));
+    return nt->Signature == IMAGE_NT_SIGNATURE && rva + size <= nt->OptionalHeader.SizeOfImage;
+}
+
+/// Checks that the running game is the build the addresses and layouts above belong to. Logs the first mismatch.
+bool checkBuild() {
+    const std::string hint = std::string("; this Lever supports Minecraft ") + kGameVersion + " only, no Mods page";
+    for (const Fingerprint& f : kFingerprints) {
+        const std::uintptr_t at = f.rva + f.offset;
+        if (!inImage(at, f.bytes.size())
+            || std::memcmp(reinterpret_cast<const void*>(imageBase() + at), f.bytes.begin(), f.bytes.size()) != 0) {
+            logWarn(std::string("components: unsupported game build (") + f.name + " is not at the expected address)" + hint);
+            return false;
+        }
+    }
+    for (std::uintptr_t vt : kCheckedVtables) {
+        std::uintptr_t slot1 = 0;
+        if (inImage(vt + 8, sizeof slot1)) std::memcpy(&slot1, reinterpret_cast<const void*>(imageBase() + vt + 8), sizeof slot1);
+        if (slot1 != imageBase() + kGetDefaultState) {
+            logWarn("components: unsupported game build (component vtable mismatch)" + hint);
+            return false;
+        }
+    }
+    return true;
+}
+
 void* allocateElement() {
     // The game frees the element with its own operator delete, so it has to come from the game's allocator
     // regardless of whether the embedding mod overrides operator new.
@@ -103,13 +214,11 @@ T* at(void* raw, std::size_t off) {
 struct ProviderBase;
 void wireChangeListener(void* raw, ProviderBase* provider);
 
-// The vanilla constructors install `provider->setChangeListener([this] { publish(this + 0x140); })` (OptionComponent
-// ctor 0x4224e10, lambda invoke 0xc0c3a0 -> 0x134ac0): the base's pub/sub block at +0x140 is what the settings
-// queries subscribe to, so a provider that does not reach it never updates the screen. Hand-built components wire
-// the same thing.
-constexpr std::uintptr_t kPublishChanged = 0x134ac0;
+// The vanilla constructors install `provider->setChangeListener([this] { publish(this + 0x140); })` (publish is
+// kPublishChanged): the base's pub/sub block at +0x140 is what the settings queries subscribe to, so a provider
+// that does not reach it never updates the screen. Hand-built components wire the same thing.
 
-/// Base part of a hand-built component: the exported TextComponent constructor writes the whole 0x1e0-byte base
+/// Base part of a hand-built component: the TextComponent constructor writes the whole 0x1e0-byte base
 /// (strings, type Text, state functions, pub/sub), then the real vtable and type are patched in.
 void* beginHandBuilt(
     std::string_view           id,
@@ -120,7 +229,7 @@ void* beginHandBuilt(
 ) {
     void* raw = allocateElement();
     if (!raw) return nullptr;
-    reinterpret_cast<::Settings::TextComponent*>(raw)->$ctor(id, name, std::move(description));
+    gameFn<TextCtorFn>(kFnTextCtor)(raw, id, name, std::move(description));
     *at<int>(raw, kTypeOffset)      = type;
     *at<std::uintptr_t>(raw, 0)     = imageBase() + vtableRva;
     return raw;
@@ -337,7 +446,12 @@ struct StringProvider : ProviderBase {
 };
 
 // IOptionsDataProvider: + getOptions, getValue, setValue(int), getInfo, flush
-using LabelVariant = std::variant<std::string, std::function<std::string()>, ::Settings::LocStringData>;
+// The third alternative is Settings::LocStringData; a same-sized stand-in keeps its destructor (not resolvable on
+// this build) out of our code. We only ever store the std::string alternative.
+struct LocStringStandIn {
+    alignas(alignof(::Settings::LocStringData)) unsigned char bytes[sizeof(::Settings::LocStringData)];
+};
+using LabelVariant = std::variant<std::string, std::function<std::string()>, LocStringStandIn>;
 struct OptionDataRaw {
     int                         value = 0;
     LabelVariant                label;
@@ -401,75 +515,24 @@ template <class T>
     return ::std::unique_ptr<T>(reinterpret_cast<T*>(p));
 }
 
-/// Resolves the BooleanComponent vtable (0 = unknown on this build): builds a throw-away BooleanComponent through
-/// the exported FactoryUtil::addBoolean (needs any valid vanilla boolean OptionID and the option registry), reads
-/// its vtable, destroys it in place and frees the storage.
-std::uintptr_t booleanVtable() {
-    static const std::uintptr_t resolved = []() -> std::uintptr_t {
-        if (!gOptions) {
-            logWarn("components: no option registry; toggles fall back to dropdowns");
-            return 0;
-        }
-        std::optional<::OptionID> found;
-        for (int i = 0; i < 4096 && !found; ++i) {
-            const auto id = static_cast<::OptionID>(i);
-            if (!gOptions->isValidOption(id)) continue;
-            std::optional<::Option*> o = gOptions->getIfValid(id);
-            if (!o || !*o || !(*o)->mImpl) continue;
-            if ((*o)->mImpl->mOptionType == ::OptionType::Boolean) found = id;
-        }
-        if (!found) {
-            logWarn("components: no vanilla boolean option found; toggles fall back to dropdowns");
-            return 0;
-        }
-        std::vector<Element> tmp;
-        ::Settings::FactoryUtil::addBoolean(
-            tmp,
-            "lever.probe",
-            *found,
-            *gOptions,
-            std::optional<std::unique_ptr<::Settings::IBooleanDataProvider>>(
-                asSdk<::Settings::IBooleanDataProvider>(new BoolProvider(SettingKey{}))
-            )
-        );
-        if (tmp.empty() || !tmp.front()) {
-            logWarn("components: addBoolean produced no element; toggles fall back to dropdowns");
-            return 0;
-        }
-        void* raw = tmp.front().release();
-        for (auto& e : tmp) (void)e.release(); // never run the SDK deleter on game elements
-        const unsigned char  index = *at<unsigned char>(raw, kIndexOffset);
-        const int            type  = *at<int>(raw, kTypeOffset);
-        const std::uintptr_t vt    = *at<std::uintptr_t>(raw, 0);
-        using DeletingDtor         = void* (*)(void*, unsigned);
-        reinterpret_cast<DeletingDtor*>(vt)[0](raw, 0); // destroy in place (flag 0: no free)
-        ::ll::memory::getDefaultAllocator()._release(raw);
-        char buf[200];
-        std::snprintf(
-            buf,
-            sizeof buf,
-            "components: addBoolean probe with OptionID %d -> variant index %u, type %d, vtable +0x%llx -> %s",
-            static_cast<int>(*found),
-            index,
-            type,
-            static_cast<unsigned long long>(vt - imageBase()),
-            index == kBoolean ? "native toggles" : "unexpected, toggles fall back to dropdowns"
-        );
-        logInfo(buf);
-        return index == kBoolean ? vt - imageBase() : 0;
-    }();
-    return resolved;
-}
-
 } // namespace
 
-void setOptionRegistry(::IOptionRegistry* options) { gOptions = options; }
+bool supported() {
+    static const bool ok = checkBuild();
+    return ok;
+}
+
+std::uintptr_t buildRegistryAddress() { return imageBase() + kFnBuildRegistry; }
+
+void registerFactory(::Settings::Registry& registry, std::string_view key, Factory factory) {
+    gameFn<RegisterFactoryFn>(kFnRegisterFactory)(&registry, key, std::move(factory));
+}
 
 Element makeText(std::string_view id, std::string_view name, std::optional<std::string> description) {
     void* raw = allocateElement();
     if (!raw) return nullptr;
     if (description) description = describe(id, *description);
-    reinterpret_cast<::Settings::TextComponent*>(raw)->$ctor(id, name, std::move(description));
+    gameFn<TextCtorFn>(kFnTextCtor)(raw, id, name, std::move(description));
     return finish(raw, kText);
 }
 
@@ -477,11 +540,11 @@ Element makeGroupInfo(std::string_view id, std::string_view name, std::optional<
     void* raw = allocateElement();
     if (!raw) return nullptr;
     if (description) description = describe(id, *description);
-    reinterpret_cast<::Settings::GroupInfoComponent*>(raw)->$ctor(id, name, std::move(description));
+    gameFn<TextCtorFn>(kFnGroupInfoCtor)(raw, id, name, std::move(description)); // same parameters as Text
     return finish(raw, kGroupInfo);
 }
 
-bool togglesSupported() { return booleanVtable() != 0; }
+bool togglesSupported() { return kVtBoolean != 0; }
 
 void notifyChanged(std::string_view modId, std::string_view pageId, std::string_view settingId) {
     if (modId.empty()) return;
@@ -511,7 +574,7 @@ std::optional<std::string> descOf(std::string_view id, const Setting& s) { retur
 
 Element makeToggle(std::string_view id, const Setting& s, SettingKey key) {
     if (!togglesSupported()) return nullptr;
-    void* raw = beginHandBuilt(id, s.label, descOf(id, s), kTypeBoolean, booleanVtable());
+    void* raw = beginHandBuilt(id, s.label, descOf(id, s), kTypeBoolean, kVtBoolean);
     if (!raw) return nullptr;
     // BooleanComponent: +0x1e0 unique_ptr<IBooleanDataProvider>, +0x1e8 std::function<vector<
     // BooleanConfirmationRequest>()> (the query invokes it unconditionally: an empty std::function throws)
@@ -562,12 +625,7 @@ Element makeDropdown(std::string_view id, const Setting& s, SettingKey key, bool
     if (!raw) return nullptr;
     auto* provider     = new OptionsProvider(std::move(key), s.options);
     provider->asToggle = asToggle;
-    reinterpret_cast<::Settings::OptionComponent*>(raw)->$ctor(
-        id,
-        s.label,
-        descOf(id, s),
-        asSdk<::Settings::IOptionsDataProvider>(provider)
-    );
+    gameFn<OptionCtorFn>(kFnOptionCtor)(raw, id, s.label, descOf(id, s), asSdk<::Settings::IOptionsDataProvider>(provider));
     return finish(raw, kOption);
 }
 
@@ -602,14 +660,15 @@ Element makeButton(std::string_view id, const Setting& s, SettingKey key) {
         if (cb) cb();
         if (done) done(true);
     };
-    reinterpret_cast<::Settings::ActionComponent*>(raw)->$ctor(
+    gameFn<ActionCtorFn>(kFnActionCtor)(
+        raw,
         id,
         s.label,
         descOf(id, s),
         s.label, // action label (the button text)
         std::function<void(std::function<void(bool)>)>(std::move(onClick)),
-        std::nullopt,
-        std::nullopt,
+        EmptyOptional<0x88>{}, // no confirmation request
+        EmptyOptional<0xb0>{}, // no async progress info
         asSdk<::Settings::IActionDataProvider>(new ActionProvider(std::move(key)))
     );
     return finish(raw, kAction);

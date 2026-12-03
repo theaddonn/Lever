@@ -14,8 +14,10 @@ The cross-copy ABI is built for long-term backward compatibility: a frozen boots
 
 | Component                     | Version          |
 | ----------------------------- | ---------------- |
-| Minecraft Bedrock for Windows | 1.26.51.01       |
-| LeviLamina                    | 26.51.6 (client) |
+| Minecraft Bedrock for Windows | 1.26.60.5         |
+| LeviLamina                    | 26.60.12 (client) |
+
+Lever calls a few game functions by their address in that exact build (LeviLamina has no symbols for the settings screen on the client). On any other game build it detects the mismatch at start-up, logs one warning and stays inactive: mods keep working, there is just no Mods page.
 
 ## Using it in a mod
 

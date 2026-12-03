@@ -7,7 +7,7 @@ add_rules("mode.debug", "mode.release")
 add_repositories("levimc-repo https://github.com/LiteLDev/xmake-repo.git")
 
 -- Lever only targets the client; the option exists so the levilamina package config matches consumers.
-add_requires("levilamina 26.51.6", {configs = {target_type = "client"}})
+add_requires("levilamina 26.60.12", {configs = {target_type = "client"}})
 
 if not has_config("vs_runtime") then
     set_runtimes("MD")

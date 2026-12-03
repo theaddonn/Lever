@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Targets Minecraft Bedrock 1.26.60.5 with LeviLamina 26.60.12 (was 1.26.51.01 / 26.51.6).
+- LeviLamina 26.60 no longer resolves the game's `Settings::` symbols on the client, so the settings-registry hook,
+  the component constructors and `registerSettingsFactory` are now used by their address in the game image instead
+  of through the SDK.
+- Toggles no longer probe for their vtable through `FactoryUtil::addBoolean` at start-up; the address is part of the
+  per-build table.
+
+### Added
+
+- Game build check: before hooking anything Lever compares known code bytes and vtable slots of the running game
+  with the supported build. On any other build it logs one warning and stays inactive (no Mods page, no hooks).
+
 ## [0.2.0] - 2026-10-28
 
 One settings page per mod, dependent rows and a higher-level consumer API. The C++ API changed (see Changed); the

@@ -4,7 +4,7 @@ Status: pre-alpha. The consumer API, the C ABI, the host election, the in-proces
 
 ## Goal
 
-A build-time static library that Minecraft Bedrock LeviLamina 26.51.6 **client** mods embed to get, inside the vanilla Ore UI:
+A build-time static library that Minecraft Bedrock LeviLamina 26.60.12 **client** mods embed to get, inside the vanilla Ore UI:
 
 - a "Mods" tab in the settings screen with one page per mod page and a generated info page per mod (name, version, author, description),
 - an entry in the pause menu,
@@ -49,7 +49,7 @@ in-game screens) are a different stack it does not cover, and does not touch the
 
 Tier 2 of this library should port that pipeline (view capture, `sendScript`, the JS<->native bridge, the
 vtable fingerprint check before installing a hook, JS console/exception routing to the native logger)
-rather than splicing `hbui` bundles on load, re-verified against LeviLamina 26.51.6. The licence allows
+rather than splicing `hbui` bundles on load, re-verified against LeviLamina 26.60.12. The licence allows
 copying; keep a credit line in the source files that derive from it. Tier 1 (native settings registry) and
 the embedded-library host election stay as designed here; Dear-OreUI is a runtime dependency mod.
 
@@ -121,7 +121,12 @@ xmake -P . -y && xmake run -P . lever_tests
 
 Implemented in `src/platform/win32/SettingsHook.cpp` + `NativeComponents.cpp`:
 
-- Every copy hooks `Settings::RegistryBuilder::buildDefaultSettingsRegistry` (exported) at init. The game builds its
+- Game build: LeviLamina 26.60 resolves none of the `Settings::` symbols on the client, so the hook target, the
+  component constructors, `Registry::registerSettingsFactory` and the publish function are used by their address in
+  Minecraft 1.26.60.5. `native::supported()` compares known code bytes and vtable slots once; on any other build it
+  logs a warning and no copy installs the hook, so there is no Mods page and nothing else is touched. Porting to a
+  new game build means updating the address block at the top of `NativeComponents.cpp` and re-checking the layouts.
+- Every copy hooks `Settings::RegistryBuilder::buildDefaultSettingsRegistry` at init. The game builds its
   settings registry lazily on the first settings access, so the hook runs before any settings screen exists. Inside
   the hook the election runs if it has not yet, and only the elected host injects; the other copies pass through.
 - Nav: the `settings-tabs-groups` factory (the list of nav sections) is wrapped to append a "Mods" section
@@ -141,11 +146,11 @@ Implemented in `src/platform/win32/SettingsHook.cpp` + `NativeComponents.cpp`:
   prints the real value. The divider ticks follow the presence of the native step, so they are drawn only for
   sliders with at most 10 positions unless `showSteps` says otherwise.
 - Component elements are built in game-sized raw storage from the game's allocator.
-  Text/GroupInfo/Option/Action use their exported constructors; Boolean/Number/String/Banner are hand built: base via
-  `TextComponent::$ctor`, then the real vtable, type and derived fields. Data providers are our own classes with the
+  Text/GroupInfo/Option/Action use the game's constructors; Boolean/Number/String/Banner are hand built: base via
+  the `TextComponent` constructor, then the real vtable, type and derived fields. Data providers are our own classes with the
   game's vtable order; they resolve the setting in the host model on every call, so a mod that unregistered is never
-  called back. The Boolean vtable is discovered at runtime from a probe element built by the exported `FactoryUtil::addBoolean`;
-  if that fails, toggles render as two-entry dropdowns. Descriptions are registered as runtime translations because
+  called back. Toggles use the Option vtable (the game shares one vtable between the two classes); a build without a
+  known Boolean vtable would render toggles as two-entry dropdowns. Descriptions are registered as runtime translations because
   the game drops a description whose I18n lookup returns the input unchanged.
 - `getFeatures` reports `LEVER_FEATURE_GLOBAL_SETTINGS | LEVER_FEATURE_INFO_PAGES`.
 

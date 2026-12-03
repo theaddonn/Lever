@@ -1,8 +1,8 @@
 #pragma once
 
 // Builds elements of the game's settings component variant (Settings::Registry::SettingsFactory result items) in
-// memory the game can own and destroy, for Minecraft Bedrock 1.26.51 (every offset below was verified against
-// that build).
+// memory the game can own and destroy, for Minecraft Bedrock 1.26.60.5 (every offset and address was verified
+// against that build; supported() refuses any other).
 //
 // The SDK declares Settings::Component<T> as an empty template, so sizeof()/layout of the SDK component classes and
 // of std::variant over them are WRONG for the real objects. Real layout: a variant element is 0x3d0 bytes, the
@@ -10,10 +10,12 @@
 // +0x28, SettingsType +0x48, optional<string> description +0x50, two std::functions, a pub/sub object); the derived
 // fields start at +0x1e0 in the SDK's declaration order.
 //
-// Text, GroupInfo, Option and Action have exported constructors and are built with them. Boolean, Number<float>,
-// String and Banner have none: they are "hand built" (base via the exported TextComponent constructor, then the
-// real vtable, the type and the derived fields written in place). Data providers are our own classes with the
-// game's vtable order, allocated and freed on our side through their virtual destructor.
+// LeviLamina does not resolve the Settings:: symbols on this client build, so the game functions are called by
+// their address in the game image. Text, GroupInfo, Option and Action are built with the game's constructors.
+// Boolean, Number<float>, String and Banner have no usable constructor: they are "hand built" (base via the
+// TextComponent constructor, then the real vtable, the type and the derived fields written in place). Data
+// providers are our own classes with the game's vtable order, allocated and freed on our side through their
+// virtual destructor.
 //
 // A returned element must be handed to the game (moved into a factory result) and never destroyed on our side:
 // the SDK deleter would run the wrong variant destructor.
@@ -21,7 +23,6 @@
 #include "internal/Model.h"
 
 // All alternatives of the component variant must be complete types wherever std::vector<Element> is destroyed.
-#include "mc/client/options/IOptionRegistry.h"
 #include "mc/client/settings/ActionComponent.h"
 #include "mc/client/settings/BannerComponent.h"
 #include "mc/client/settings/BooleanComponent.h"
@@ -38,6 +39,7 @@
 #include "mc/client/settings/StringComponent.h"
 #include "mc/client/settings/TextComponent.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -66,8 +68,15 @@ Element makeBanner(std::string_view id, const Setting& s);
 /// Builds the element for a model setting (nullptr when the kind cannot be rendered on this game version).
 Element makeSetting(std::string_view id, const Setting& s, SettingKey key);
 
-/// The game's option registry (from the builder context); needed once to discover the Boolean vtable.
-void setOptionRegistry(::IOptionRegistry* options);
+/// true when the running game is the build this file was written for. Checked once (it compares known code bytes
+/// and vtable slots); when false, nothing else in this namespace may be called and no hook may be installed.
+bool supported();
+
+/// Absolute address of Settings::RegistryBuilder::buildDefaultSettingsRegistry (the hook target).
+std::uintptr_t buildRegistryAddress();
+
+/// Settings::Registry::registerSettingsFactory: adds `factory` under `key` unless the key exists already.
+void registerFactory(::Settings::Registry& registry, std::string_view key, Factory factory);
 
 /// Pushes the descriptions registered since the last call into the game's I18n (call after a factory run).
 void flushTranslations();
